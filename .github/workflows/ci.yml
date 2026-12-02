@@ -12,8 +12,10 @@ permissions:
 
 env:
   # GHCR repository names are lowercase even though GitHub's repository path
-  # keeps the original casing. Keep in sync with release.yml.
-  IMAGE_NAME: ghcr.io/autumnsentiment/trae2api-cn
+  # keeps the original casing. The package belongs to the fork organization so
+  # the workflow token can push without a personal access token.
+  # Keep in sync with release.yml.
+  IMAGE_NAME: ghcr.io/liminalselves/trae2api-cn
 
 concurrency:
   group: ci-${{ github.ref }}
