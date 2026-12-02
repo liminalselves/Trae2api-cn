@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install test dependencies
+        run: python -m pip install -r requirements-dev.txt
+      - name: Run tests
+        run: python -m pytest -q
+
+  compose-image:
+    name: Docker Compose image check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Prepare compose inputs
+        run: |
+          cp .env.example .env
+          # The production compose file joins the external new-api network.
+          # Pre-create it so `compose config`/`up` can resolve the reference
+          # on an empty CI host.
+          docker network create new-api_new-api-network || true
+
+      - name: Validate compose configuration
+        run: docker compose config --quiet
+
+      - name: Build compose image
+        env:
+          RELAY_BUILD_REVISION: ${{ github.sha }}
+        run: docker compose build
+
+      - name: Start the compose service
+        run: |
+          mkdir -p data
+          docker compose up -d
+          docker compose ps
+
+      - name: Wait for the health endpoint
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 30); do
+            if curl -fsS "http://127.0.0.1:8000/healthz" >/dev/null; then
+              echo "healthz ok after ${attempt} attempt(s)"
+              exit 0
+            fi
+            if ! docker compose ps --status running --quiet | grep -q .; then
+              echo "container exited before becoming healthy" >&2
+              docker compose logs --no-color || true
+              exit 1
+            fi
+            sleep 2
+          done
+          echo "container did not become healthy in time" >&2
+          docker compose logs --no-color || true
+          exit 1
+
+      - name: Tear down
+        if: always()
+        run: |
+          docker compose down --volumes --remove-orphans || true
+          rm -rf data
