@@ -2124,24 +2124,58 @@ def set_max_mode_settings(enabled: bool, models='') -> dict:
 
 
 _AUTO_ROUTE_ENV = 'TRAE_AUTO_ROUTE'
+_AUTO_ROUTE_OVERSIZE_ENV = 'TRAE_AUTO_ROUTE_OVERSIZE_IDE'
+
+
+def _env_flag_on(name: str) -> bool:
+    return os.environ.get(name, '').strip().lower() in ('1', 'true', 'yes', 'on')
 
 
 def get_auto_route_settings() -> dict:
-    """Return the auto endpoint routing switch; the console value wins over env."""
+    """Return the auto endpoint routing switches; the console value wins over env.
+
+    ``oversize_ide`` (send an over-long Remote request to IDE instead of
+    failing) only means something while auto routing is on, so it reads as off
+    otherwise even if a stale value was saved.
+    """
     with _STORE_LOCK:
         saved = _settings.get('auto_route')
     if isinstance(saved, dict):
-        return {'enabled': bool(saved.get('enabled')), 'source': 'console'}
-    enabled = os.environ.get(_AUTO_ROUTE_ENV, '').strip().lower() in ('1', 'true', 'yes', 'on')
-    return {'enabled': enabled, 'source': 'env'}
+        enabled = bool(saved.get('enabled'))
+        oversize = bool(saved.get('oversize_ide'))
+        source = 'console'
+    else:
+        enabled = _env_flag_on(_AUTO_ROUTE_ENV)
+        oversize = _env_flag_on(_AUTO_ROUTE_OVERSIZE_ENV)
+        source = 'env'
+    return {'enabled': enabled, 'oversize_ide': enabled and oversize, 'source': source}
 
 
-def set_auto_route_settings(enabled: bool) -> dict:
+def set_auto_route_settings(enabled: bool, oversize_ide=None) -> dict:
+    """Save the auto routing switches.
+
+    ``oversize_ide=None`` keeps the stored value. Turning it on while auto
+    routing is off is rejected, because the dispatcher would never use it.
+    """
     with _STORE_LOCK:
-        _settings['auto_route'] = {'enabled': bool(enabled)}
+        saved = _settings.get('auto_route')
+        if oversize_ide is None:
+            oversize = bool(saved.get('oversize_ide')) if isinstance(saved, dict) else _env_flag_on(_AUTO_ROUTE_OVERSIZE_ENV)
+        else:
+            oversize = bool(oversize_ide)
+        if oversize and not enabled:
+            if oversize_ide:
+                raise ValueError('请先开启自动路由，再开启超长请求回落 IDE')
+            # Switching auto routing off silently clears the dependent switch.
+            oversize = False
+        _settings['auto_route'] = {'enabled': bool(enabled), 'oversize_ide': oversize}
         _save_accounts()
     os.environ[_AUTO_ROUTE_ENV] = '1' if enabled else '0'
-    _write_env_values({_AUTO_ROUTE_ENV: '1' if enabled else '0'})
+    os.environ[_AUTO_ROUTE_OVERSIZE_ENV] = '1' if oversize else '0'
+    _write_env_values({
+        _AUTO_ROUTE_ENV: '1' if enabled else '0',
+        _AUTO_ROUTE_OVERSIZE_ENV: '1' if oversize else '0',
+    })
     return get_auto_route_settings()
 
 

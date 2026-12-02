@@ -282,27 +282,31 @@ class RemoteClientTests(unittest.TestCase):
         self.assertNotEqual(first, second)
         self.assertNotIn("_session_nonce", options)
 
-    def test_create_session_gives_up_after_repeated_busy_responses(self):
+    def test_create_session_gives_up_after_one_fresh_id_retry(self):
         class AlwaysBusyClient(_Client):
             async def post(self, url, **kwargs):
                 self.posts.append((url, kwargs))
                 return _Response(
                     status_code=409,
-                    text='{"error":{"reason":"operation_in_progress","retry_after_seconds":0}}',
+                    text='{"error":{"reason":"operation_in_progress","retry_after_seconds":1}}',
                 )
 
         async def run():
             client = AlwaysBusyClient()
-            with self.assertRaises(trae_remote_client.RemoteSessionBusy):
+            with self.assertRaises(trae_remote_client.RemoteSessionBusy) as ctx:
                 await trae_remote_client.create_session(
                     client,
                     "jwt-token",
                     "auto",
                     [{"role": "user", "content": "hello"}],
                 )
-            return client.posts
+            return client.posts, ctx.exception
 
-        self.assertEqual(len(asyncio.run(run())), 3)
+        posts, error = asyncio.run(run())
+        # One original attempt plus exactly one fresh-session-id retry.
+        self.assertEqual(len(posts), 2)
+        self.assertGreater(error.query_chars, 0)
+        self.assertIn("query_chars=", str(error))
 
     def test_create_session_normalizes_nested_non_json_values(self):
         async def run():

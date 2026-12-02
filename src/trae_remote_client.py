@@ -962,22 +962,16 @@ def _max_mode_fields(
 
 
 class RemoteSessionBusy(RuntimeError):
-    """Trae rejected create_session because the stable session is mid-operation."""
+    """Trae answered create_session with 409 ``operation_in_progress`` twice.
 
-    def __init__(self, message: str, retry_after: float = 1.0) -> None:
+    The second attempt already used a fresh session id, so a same-session
+    collision is ruled out. Trae answers the same way for queries above about
+    20,000 characters, hence ``query_chars`` is carried for the caller.
+    """
+
+    def __init__(self, message: str, query_chars: int = 0) -> None:
         super().__init__(message)
-        self.retry_after = retry_after
-
-
-_SESSION_BUSY_ATTEMPTS = 3
-_SESSION_BUSY_MAX_WAIT = 2.0
-
-
-def _session_busy_retry_after(text: str) -> float:
-    match = re.search(r'retry_after_seconds"?\s*:\s*(\d+(?:\.\d+)?)', text)
-    if not match:
-        return 1.0
-    return min(max(float(match.group(1)), 0.0), _SESSION_BUSY_MAX_WAIT)
+        self.query_chars = max(0, int(query_chars))
 
 
 async def create_session(
@@ -988,34 +982,30 @@ async def create_session(
     *,
     options: Optional[Mapping[str, Any]] = None,
 ) -> tuple[str, str]:
-    """Create a remote session, moving to a fresh session id when the stable one is busy.
+    """Create a remote session, retrying once on a fresh session id after a 409.
 
     The stable per-account/model/cache-key session id keeps prompt-cache
     affinity, but Trae allows one in-flight operation per session id and
-    answers 409 ``operation_in_progress`` to a concurrent create. Concurrent
-    requests therefore retry on a unique one-off id instead of failing.
+    answers 409 ``operation_in_progress`` to a concurrent create. One retry on
+    a unique one-off id recovers that case. A second 409 is deterministic
+    (oversized query), so it is raised instead of replayed.
     """
 
-    attempt_options = options
-    for attempt in range(_SESSION_BUSY_ATTEMPTS):
-        try:
-            return await _create_session_once(
-                client, token, model, messages, options=attempt_options
-            )
-        except RemoteSessionBusy as busy:
-            if attempt + 1 >= _SESSION_BUSY_ATTEMPTS:
-                raise
-            logger.warning(
-                "remote create session busy; retrying on a fresh session id "
-                "attempt=%d model=%s",
-                attempt + 1,
-                model,
-            )
-            attempt_options = dict(options or {})
-            attempt_options["_session_nonce"] = uuid.uuid4().hex
-            if attempt >= 1:
-                await asyncio.sleep(busy.retry_after)
-    raise AssertionError("unreachable")
+    try:
+        return await _create_session_once(
+            client, token, model, messages, options=options
+        )
+    except RemoteSessionBusy:
+        logger.warning(
+            "remote create session busy; retrying once on a fresh session id "
+            "model=%s",
+            model,
+        )
+    retry_options = dict(options or {})
+    retry_options["_session_nonce"] = uuid.uuid4().hex
+    return await _create_session_once(
+        client, token, model, messages, options=retry_options
+    )
 
 
 async def _create_session_once(
@@ -1199,9 +1189,12 @@ async def _create_session_once(
     )
     text = response.text
     if response.status_code == 409 and "operation_in_progress" in text:
+        query_chars = len(str(initial_message.get("query") or ""))
         raise RemoteSessionBusy(
-            f"Trae remote create_session [409]: {text[:500]}",
-            _session_busy_retry_after(text),
+            f"Trae remote create_session [409]: {text[:500]} "
+            f"(query_chars={query_chars}; Trae also returns this for queries "
+            "above about 20000 characters)",
+            query_chars,
         )
     if response.status_code >= 400:
         raise RuntimeError(f"Trae remote create_session [{response.status_code}]: {text[:500]}")

@@ -188,6 +188,7 @@ Actions 发布的镜像会把提交 SHA 写入 `RELAY_BUILD_REVISION` 镜像 lab
 | `TRAE_REMOTE_MAX_HISTORY_CHARS` | `480000` | remote 历史文本字符上限（压缩阶段） |
 | `TRAE_REMOTE_QUERY_MAX_CHARS` | `480000` | remote 实际 query（含图片 Base64）的硬上限；上游超过约 500K 字符会静默结束事件流，超限时从最早的非系统消息开始裁剪；仅裁文字，不截断图片，仍超限则在请求上游前返回 413 |
 | `TRAE_AUTO_ROUTE` | `0` | 自动路由默认值，控制台「自动路由」开关保存后以控制台为准；开启后带图片、`tools` / `tool_choice` 或工具历史的请求走 IDE Agent，纯文字聊天走 Remote；工具协议不允许回落到不支持调用方工具的 Remote/Work，压缩后仍超过 Remote query 上限的图片请求保留原端点错误 |
+| `TRAE_AUTO_ROUTE_OVERSIZE_IDE` | `0` | 自动路由的子开关，仅在自动路由开启时生效；控制台「自动路由」面板保存后以控制台为准。Remote 对超过约 2 万字符的请求会返回 409 `operation_in_progress`（换会话 ID 重试一次仍失败），开启后这类请求改走 IDE，关闭时返回 413 并说明字符数 |
 | `TRAE_AUTO_CHECKIN` | `0` | 定时自动签到默认值，控制台「自动签到」开关保存后以控制台为准 |
 | `TRAE_AUTO_CHECKIN_TIME` | `08:30` | 每日自动签到时间（`HH:MM`，北京时间）；relay 晚于该时间启动时当天会补签一次 |
 | `TRAE_REMOTE_MAX_MODE` | `0` | 默认值，控制台「1M 上下文」开关保存后以控制台为准（写入 `data/accounts.json`，重启后保留）；仅当当前账号与 raw function 的模型 descriptor 明确声明 `max_mode` 及上下文/输出上限时启用 Max，不合成 1M/936K/64K 参数 |
@@ -325,6 +326,8 @@ Raw-v2 的 `4001` / 普通 `1005` 兼容拒绝，仅在没有模型输出、工�
 路由规则：请求包含调用方工具定义、工具选择参数或工具历史时，先约束到支持该协议的端点；显式选择 Remote/Work 也会改送 IDE，工具请求不回落 Remote/Work。普通文本请求会先尝试所选端点，`ide` / `solo` / `work`（以及旧别名 `work-agent`）失败时可回落 `remote`。企业模式会固定选定账号并送往 Raw，禁止回落到个人端点；关闭企业模式后恢复普通路由。空响应仅在允许重试且未观察到模型活动时可跨端点回落。已收到输出、provider、usage 或工具事件，或返回不可重试错误时，不重放模型请求，避免重复消费。公开流的初始空 delta / 心跳不是模型输出。`TRAE_REMOTE_ONLY_MODELS` 可把指定的普通文本模型请求强制送往 remote，`*` 表示全部；它不会覆盖工具协议约束。
 
 自动路由：在「轮询与设置 → 自动路由」打开开关（或 `POST /api/auto-route {"enabled":true}`）后，每个请求按内容选端点：请求带图片、`tools` / `tool_choice` / `parallel_tool_calls`，或历史中有工具调用 / 工具结果时走 IDE Agent，纯文字聊天走 Remote。调用方工具属于传输约束：显式选择 Remote、Work 等不支持该协议的端点时，带工具请求也会改送 IDE/Solo；首个模型事件前的普通文本错误仍可按端点策略回落，但工具请求不会重放到不安全端点。图片经 IDE 原生媒体通道发送，不占用 Remote 的扁平化 query 预算；显式指定的模型保持不变。回落前会检查含图片的完整 query，压缩后仍超限则跳过 Remote 并保留原端点错误，小图仍可正常回落。显式选择 Remote 时，超限请求返回 413，不再轮询重放。开关开启时预设端点的模式选择不再生效，关闭后恢复预设端点。本地 CLI / TraeWork native 模式不受影响。模型测试页可选「自动路由」单独验证，不需要打开全局开关。
+
+超长请求：Trae Remote 对展平后超过约 2 万字符的 `create_session` 一律返回 409 `operation_in_progress`，与会话并发无关（实测 19968 字符通过、20168 字符失败）。relay 只在换一个新会话 ID 后重试一次，仍被拒绝即停止，不再回落 Work 或轮换账号，避免白白多打上游请求。「自动路由 → 超长请求回落 IDE」开启时这类请求改走 IDE，关闭时返回 413 `context_length_exceeded`；字符数低于 2 万的同类 409 返回 503。IDE/Solo 的缓存命中通常低于 Remote，单次积分消耗可能更高。
 
 企业 Raw 端点的 HTTP body 固定为 `config_name`、`conversation_id`、`messages`、`model_name`、`session_id`、`stream` 六个字段，OpenAI 工具字段由 relay 转成系统提示，再把模型文本中的工具调用解析回 OpenAI 事件；个人账号因缺少企业 app config 仍无法通过上游绑定校验。企业开关优先于自动路由，`POST /api/enterprise {"enabled":true,"account_id":"已导入账号ID"}` 启用，`{"enabled":false}` 关闭；`GET /api/enterprise` 返回当前设置。
 

@@ -1739,6 +1739,7 @@ def _web_login_html() -> str:
     polling = auth.get_polling_status()
     settings = auth.get_settings()
     auto_route_on = _auto_route_enabled()
+    oversize_ide_on = _auto_route_oversize_ide_enabled()
     reasoning_output = auth.get_reasoning_output_settings()
     enterprise_settings = auth.get_enterprise_settings()
     enterprise_on = bool(enterprise_settings.get("enabled"))
@@ -1992,6 +1993,8 @@ def _web_login_html() -> str:
     max_models = html_mod.escape(max_settings.get('models') or '')
     max_state_text = '已开启' if max_settings.get('enabled') else '已关闭'
     auto_route_checked = 'checked' if auto_route_on else ''
+    oversize_ide_checked = 'checked' if oversize_ide_on else ''
+    oversize_ide_disabled = '' if auto_route_on else 'disabled'
     auto_route_state_text = '已开启' if auto_route_on else '已关闭'
     reasoning_output_on = bool(reasoning_output.get("enabled"))
     reasoning_output_checked = 'checked' if reasoning_output_on else ''
@@ -2366,6 +2369,12 @@ def _web_login_html() -> str:
     <div class="switch-text"><strong>启用自动路由</strong><span>工具或图片请求走 IDE Agent，纯文字走 Remote；企业账号模式优先</span></div>
     <label class="switch" title="启用自动路由">
       <input type="checkbox" id="auto-route-toggle" {auto_route_checked} onchange="markAutoRouteDirty()" aria-label="启用自动路由"><span class="track"></span>
+    </label>
+  </div>
+  <div class="switch-row">
+    <div class="switch-text"><strong>超长请求回落 IDE</strong><span>Remote 拒绝过长请求（约 2 万字符以上，上游报 409）时，改走 IDE 端点；需先开启自动路由</span></div>
+    <label class="switch" title="需先开启自动路由">
+      <input type="checkbox" id="auto-route-oversize-toggle" {oversize_ide_checked} {oversize_ide_disabled} onchange="markAutoRouteDirty()" aria-label="超长请求回落 IDE"><span class="track"></span>
     </label>
   </div>
   <div class="btn-group">
@@ -4058,7 +4067,18 @@ function markAutoRouteDirty(){{
   // auto routing is turned on, before the save round-trip completes.
   var toggle=document.getElementById('auto-route-toggle');
   applyEndpointLock(toggle&&toggle.checked);
+  syncOversizeToggle();
   showMsg('auto-route-msg','自动路由设置已修改，点击“保存自动路由”后生效',true,0);
+}}
+// The oversize fallback only applies while auto routing is on, so it is
+// disabled and cleared together with the main switch.
+function syncOversizeToggle(){{
+  var main=document.getElementById('auto-route-toggle');
+  var sub=document.getElementById('auto-route-oversize-toggle');
+  if(!sub) return;
+  var on=!!(main&&main.checked);
+  sub.disabled=!on;
+  if(!on) sub.checked=false;
 }}
 // Auto routing owns the endpoint choice while it is on: the dispatcher ignores
 // the preset, so the form is locked instead of accepting a value that would
@@ -4095,9 +4115,12 @@ function applyEndpointLock(enabled){{
 }}
 async function saveAutoRoute(){{
   var toggle=document.getElementById('auto-route-toggle');
-  var d=await postJSON('/api/auto-route',{{enabled:toggle.checked}});
+  var sub=document.getElementById('auto-route-oversize-toggle');
+  var d=await postJSON('/api/auto-route',{{enabled:toggle.checked,oversize_ide:!!(toggle.checked&&sub&&sub.checked)}});
   if(d.success){{
     toggle.checked=!!d.enabled;
+    if(sub) sub.checked=!!d.oversize_ide;
+    syncOversizeToggle();
     var button=document.getElementById('auto-route-save-btn');
     if(button) button.disabled=true;
     setStatePill('auto-route-state',d.enabled?'已开启':'已关闭',d.enabled);
@@ -8948,6 +8971,10 @@ async def run_remote_session(messages, model, stream: bool, options: Optional[di
         text = str(error or "").lower()
         if isinstance(error, trae_remote_client.RemoteModelNotEntitled):
             return False
+        if isinstance(error, trae_remote_client.RemoteSessionBusy):
+            # create_session already retried once on a fresh session id; Work
+            # uses the same endpoint and would only repeat the rejection.
+            return False
         if _is_remote_account_capacity_error(error):
             return False
         if any(
@@ -10412,7 +10439,7 @@ async def _run_remote_stream_with_retry(
                 messages, model, True, initial_options
             )
             break
-        except RemoteQueryTooLarge:
+        except (RemoteQueryTooLarge, trae_remote_client.RemoteSessionBusy):
             raise
         except (
             EmptyUpstreamResponse,
@@ -10508,7 +10535,7 @@ async def _run_remote_stream_with_retry(
                 return
             except asyncio.CancelledError:
                 raise
-            except RemoteQueryTooLarge:
+            except (RemoteQueryTooLarge, trae_remote_client.RemoteSessionBusy):
                 # Request-size errors are deterministic and cannot be repaired
                 # by another account.
                 raise
@@ -10640,7 +10667,7 @@ async def _run_remote_with_retry(
                 return await run_remote_session(
                     messages, model, stream, attempt_options
                 )
-            except RemoteQueryTooLarge:
+            except (RemoteQueryTooLarge, trae_remote_client.RemoteSessionBusy):
                 # This is a deterministic request-size failure. Preserve it
                 # for the dispatcher so it can return 413 without replaying
                 # the same payload on another account.
@@ -11907,6 +11934,23 @@ def _auto_route_enabled() -> bool:
         return False
 
 
+def _auto_route_oversize_ide_enabled() -> bool:
+    """Whether an over-long Remote request may be re-sent through IDE.
+
+    The setting already reads as off while auto routing is off.
+    """
+    try:
+        return bool(auth.get_auto_route_settings().get("oversize_ide"))
+    except Exception:
+        return False
+
+
+# Trae Remote rejects flattened queries above about this many characters with
+# a misleading 409 ``operation_in_progress`` (measured 2026-12-02: 19968 passed,
+# 20168 failed). Used only to word the error, never to pre-reject a request.
+_REMOTE_OVERSIZE_HINT_CHARS = 20000
+
+
 def _task_model_routing_enabled() -> bool:
     """Whether ``model=auto`` should be assigned from task complexity.
 
@@ -13156,6 +13200,38 @@ async def _dispatch_chat(messages, model, stream: bool, options: Optional[dict] 
                     "context_length_exceeded",
                     "messages",
                 )
+            if isinstance(e, trae_remote_client.RemoteSessionBusy):
+                if (
+                    mode in ("remote", "work")
+                    and fallback_enabled
+                    and "ide" not in modes
+                    and _auto_route_oversize_ide_enabled()
+                ):
+                    # Remote keeps answering 409 even on a fresh session id,
+                    # which is how it rejects an over-long query. IDE sends the
+                    # same messages as structured turns and accepts them.
+                    logger.warning(
+                        "remote create rejected (query_chars=%d); "
+                        "falling back to ide id=%s",
+                        e.query_chars,
+                        str(options.get("_relay_request_id") or ""),
+                    )
+                    errors.append(f"{mode}: {e}")
+                    modes.append("ide")
+                    continue
+                if e.query_chars >= _REMOTE_OVERSIZE_HINT_CHARS:
+                    return _openai_error(
+                        413,
+                        f"Trae Remote rejected this request "
+                        f"({e.query_chars} characters; it refuses queries above "
+                        f"about {_REMOTE_OVERSIZE_HINT_CHARS} characters and "
+                        "reports it as 409 operation_in_progress). Shorten the "
+                        "conversation, use the IDE/Solo endpoint, or turn on "
+                        "'oversize requests fall back to IDE' under auto routing.",
+                        "context_length_exceeded",
+                        "messages",
+                    )
+                return _openai_error(503, str(e), "upstream_session_busy")
             if isinstance(e, _ModelAccountUnavailable):
                 return _openai_error(503, str(e), "model_account_unavailable")
             if isinstance(e, trae_remote_client.RemoteModelNotEntitled):
@@ -16146,7 +16222,11 @@ async def api_set_auto_route(request: Request):
         return JSONResponse({"success": False, "error": "Invalid JSON body"}, status_code=400)
     if not isinstance(body, dict) or "enabled" not in body:
         return JSONResponse({"success": False, "error": "enabled is required"}, status_code=400)
-    settings = auth.set_auto_route_settings(_truthy(body.get("enabled")))
+    oversize = _truthy(body["oversize_ide"]) if "oversize_ide" in body else None
+    try:
+        settings = auth.set_auto_route_settings(_truthy(body.get("enabled")), oversize)
+    except ValueError as exc:
+        return JSONResponse({"success": False, "error": str(exc)}, status_code=400)
     return JSONResponse({"success": True, **settings})
 
 

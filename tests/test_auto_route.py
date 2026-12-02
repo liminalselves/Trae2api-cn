@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -252,6 +253,60 @@ class AutoRouteDispatchTests(unittest.IsolatedAsyncioTestCase):
         fallback = remote.await_args.args[3]
         self.assertEqual(fallback["_upstream_fallback_from"], "ide")
 
+    async def test_remote_busy_409_falls_back_to_ide_when_switch_is_on(self):
+        busy = main_module.trae_remote_client.RemoteSessionBusy(
+            "Trae remote create_session [409]: operation_in_progress", 21843
+        )
+        remote = AsyncMock(side_effect=busy)
+        ide = AsyncMock(return_value={"route": "ide"})
+        a, b, c = self._patches(True, "remote")
+        trace = {}
+        with a, b, c, patch.object(
+            main_module, "_auto_route_oversize_ide_enabled", return_value=True
+        ), patch.object(main_module, "_run_remote_with_retry", remote), patch.object(
+            main_module, "run_ide_chat", ide
+        ):
+            result = await main_module._dispatch_chat(
+                CHAT, "glm-5.3", False, {"_upstream_trace": trace}
+            )
+        self.assertEqual(result, {"route": "ide"})
+        remote.assert_awaited_once()
+        ide.assert_awaited_once()
+        self.assertEqual(trace["actual_mode"], "ide")
+        self.assertTrue(trace["fallback_used"])
+
+    async def test_remote_busy_409_returns_clear_413_when_switch_is_off(self):
+        busy = main_module.trae_remote_client.RemoteSessionBusy(
+            "Trae remote create_session [409]: operation_in_progress", 21843
+        )
+        remote = AsyncMock(side_effect=busy)
+        ide = AsyncMock(side_effect=AssertionError("ide must not be tried"))
+        a, b, c = self._patches(True, "remote")
+        with a, b, c, patch.object(
+            main_module, "_auto_route_oversize_ide_enabled", return_value=False
+        ), patch.object(main_module, "_run_remote_with_retry", remote), patch.object(
+            main_module, "run_ide_chat", ide
+        ):
+            result = await main_module._dispatch_chat(CHAT, "glm-5.3", False, {})
+        self.assertEqual(result.status_code, 413)
+        body = json.loads(result.body)
+        self.assertEqual(body["error"]["type"], "context_length_exceeded")
+        self.assertIn("21843", body["error"]["message"])
+        remote.assert_awaited_once()
+
+    async def test_short_remote_busy_409_stays_a_retryable_503(self):
+        busy = main_module.trae_remote_client.RemoteSessionBusy(
+            "Trae remote create_session [409]: operation_in_progress", 800
+        )
+        a, b, c = self._patches(True, "remote")
+        with a, b, c, patch.object(
+            main_module, "_auto_route_oversize_ide_enabled", return_value=False
+        ), patch.object(
+            main_module, "_run_remote_with_retry", AsyncMock(side_effect=busy)
+        ):
+            result = await main_module._dispatch_chat(CHAT, "glm-5.3", False, {})
+        self.assertEqual(result.status_code, 503)
+
     async def test_ide_failure_does_not_fallback_to_remote_for_tools(self):
         ide = AsyncMock(side_effect=RuntimeError("ide down"))
         remote = AsyncMock(return_value={"route": "remote"})
@@ -365,19 +420,103 @@ class AutoRouteSettingsTests(unittest.TestCase):
                 patch.object(auth, "_settings", {}),
                 patch.dict(os.environ, {"TRAE_AUTO_ROUTE": "1"}, clear=False),
             ):
-                self.assertEqual(auth.get_auto_route_settings(), {"enabled": True, "source": "env"})
+                self.assertEqual(
+                    auth.get_auto_route_settings(),
+                    {"enabled": True, "oversize_ide": False, "source": "env"},
+                )
                 result = auth.set_auto_route_settings(False)
-                self.assertEqual(result, {"enabled": False, "source": "console"})
+                self.assertEqual(
+                    result,
+                    {"enabled": False, "oversize_ide": False, "source": "console"},
+                )
                 self.assertEqual(os.environ["TRAE_AUTO_ROUTE"], "0")
                 self.assertIn("TRAE_AUTO_ROUTE=0", env_path.read_text("utf-8"))
                 self.assertIn("UPSTREAM_MODE=remote", env_path.read_text("utf-8"))
 
+    def test_oversize_switch_requires_auto_route_and_persists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_path = root / ".env"
+            env_path.write_text("UPSTREAM_MODE=remote\n", "utf-8")
+            with (
+                patch.object(auth, "ACCOUNTS_PATH", root / "accounts.json"),
+                patch.object(auth, "ENV_PATH", env_path),
+                patch.object(auth, "_settings", {}),
+                patch.dict(os.environ, {}, clear=False),
+            ):
+                with self.assertRaises(ValueError):
+                    auth.set_auto_route_settings(False, True)
+                on = auth.set_auto_route_settings(True, True)
+                self.assertTrue(on["oversize_ide"])
+                self.assertIn(
+                    "TRAE_AUTO_ROUTE_OVERSIZE_IDE=1", env_path.read_text("utf-8")
+                )
+                # Omitting the sub switch keeps its stored value.
+                self.assertTrue(auth.set_auto_route_settings(True)["oversize_ide"])
+                # Turning auto routing off clears the dependent switch.
+                off = auth.set_auto_route_settings(False)
+                self.assertFalse(off["oversize_ide"])
+                self.assertIn(
+                    "TRAE_AUTO_ROUTE_OVERSIZE_IDE=0", env_path.read_text("utf-8")
+                )
+
+    def test_oversize_switch_reads_off_while_auto_route_is_off(self):
+        stale = {"auto_route": {"enabled": False, "oversize_ide": True}}
+        with patch.object(auth, "_settings", stale):
+            self.assertFalse(auth.get_auto_route_settings()["oversize_ide"])
+
+    def test_api_rejects_oversize_without_auto_route(self):
+        with (
+            patch.dict(os.environ, {"RELAY_API_KEYS": ""}, clear=False),
+            patch.object(
+                auth,
+                "set_auto_route_settings",
+                side_effect=ValueError("请先开启自动路由"),
+            ),
+        ):
+            client = TestClient(main_module.app)
+            bad = client.post(
+                "/api/auto-route", json={"enabled": False, "oversize_ide": True}
+            )
+        self.assertEqual(bad.status_code, 400)
+        self.assertFalse(bad.json()["success"])
+
+    def test_console_renders_oversize_toggle_state(self):
+        def page(enabled: bool, oversize: bool) -> str:
+            with (
+                patch.object(
+                    auth,
+                    "get_auto_route_settings",
+                    side_effect=lambda: {
+                        "enabled": enabled,
+                        "oversize_ide": enabled and oversize,
+                        "source": "console",
+                    },
+                ),
+                patch.dict(os.environ, {"RELAY_API_KEYS": ""}, clear=False),
+            ):
+                return TestClient(main_module.app).get("/web/login").text
+
+        pattern = r'<input[^>]*id="auto-route-oversize-toggle"[^>]*>'
+        on_html = page(True, True)
+        on = re.search(pattern, on_html).group(0)
+        self.assertIn("checked", on)
+        self.assertNotIn(" disabled", on)
+        off = re.search(pattern, page(False, True)).group(0)
+        self.assertIn(" disabled", off)
+        self.assertNotIn("checked", off)
+        self.assertIn("function syncOversizeToggle()", on_html)
+
     def test_api_round_trip_and_console_markup(self):
         state = {}
 
-        def fake_set(enabled):
+        def fake_set(enabled, oversize_ide=None):
             state["enabled"] = enabled
-            return {"enabled": enabled, "source": "console"}
+            return {
+                "enabled": enabled,
+                "oversize_ide": bool(oversize_ide),
+                "source": "console",
+            }
 
         with (
             patch.object(auth, "set_auto_route_settings", side_effect=fake_set),
