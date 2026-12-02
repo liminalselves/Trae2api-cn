@@ -616,6 +616,9 @@ def model_session_id(model: str, options: Optional[Mapping[str, Any]] = None) ->
         or "default"
     )
     variant = str(options.get("_session_variant") or "")
+    nonce = str(options.get("_session_nonce") or "")
+    if nonce:
+        variant = "".join((variant, "nonce", nonce))
     cache_key = (
         options.get("_prompt_cache_key_affinity")
     )
@@ -958,7 +961,64 @@ def _max_mode_fields(
     return fields
 
 
+class RemoteSessionBusy(RuntimeError):
+    """Trae rejected create_session because the stable session is mid-operation."""
+
+    def __init__(self, message: str, retry_after: float = 1.0) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+_SESSION_BUSY_ATTEMPTS = 3
+_SESSION_BUSY_MAX_WAIT = 2.0
+
+
+def _session_busy_retry_after(text: str) -> float:
+    match = re.search(r'retry_after_seconds"?\s*:\s*(\d+(?:\.\d+)?)', text)
+    if not match:
+        return 1.0
+    return min(max(float(match.group(1)), 0.0), _SESSION_BUSY_MAX_WAIT)
+
+
 async def create_session(
+    client: httpx.AsyncClient,
+    token: str,
+    model: str,
+    messages: list[dict[str, Any]],
+    *,
+    options: Optional[Mapping[str, Any]] = None,
+) -> tuple[str, str]:
+    """Create a remote session, moving to a fresh session id when the stable one is busy.
+
+    The stable per-account/model/cache-key session id keeps prompt-cache
+    affinity, but Trae allows one in-flight operation per session id and
+    answers 409 ``operation_in_progress`` to a concurrent create. Concurrent
+    requests therefore retry on a unique one-off id instead of failing.
+    """
+
+    attempt_options = options
+    for attempt in range(_SESSION_BUSY_ATTEMPTS):
+        try:
+            return await _create_session_once(
+                client, token, model, messages, options=attempt_options
+            )
+        except RemoteSessionBusy as busy:
+            if attempt + 1 >= _SESSION_BUSY_ATTEMPTS:
+                raise
+            logger.warning(
+                "remote create session busy; retrying on a fresh session id "
+                "attempt=%d model=%s",
+                attempt + 1,
+                model,
+            )
+            attempt_options = dict(options or {})
+            attempt_options["_session_nonce"] = uuid.uuid4().hex
+            if attempt >= 1:
+                await asyncio.sleep(busy.retry_after)
+    raise AssertionError("unreachable")
+
+
+async def _create_session_once(
     client: httpx.AsyncClient,
     token: str,
     model: str,
@@ -1138,6 +1198,11 @@ async def create_session(
         timeout=float(os.environ.get("TRAE_WEB_CONNECT_TIMEOUT", "60")),
     )
     text = response.text
+    if response.status_code == 409 and "operation_in_progress" in text:
+        raise RemoteSessionBusy(
+            f"Trae remote create_session [409]: {text[:500]}",
+            _session_busy_retry_after(text),
+        )
     if response.status_code >= 400:
         raise RuntimeError(f"Trae remote create_session [{response.status_code}]: {text[:500]}")
     try:

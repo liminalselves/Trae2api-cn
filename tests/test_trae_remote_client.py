@@ -243,6 +243,67 @@ class RemoteClientTests(unittest.TestCase):
         self.assertEqual(body["initial_message"]["model_selection_strategy"], "auto")
         self.assertIn("hello", body["initial_message"]["query"])
 
+    def test_create_session_uses_fresh_session_id_when_stable_one_is_busy(self):
+        busy_text = (
+            '{"code":991210,"error":{"reason":"operation_in_progress",'
+            '"retry_after_seconds":1},"message":"operation_in_progress"}'
+        )
+
+        class BusyOnceClient(_Client):
+            async def post(self, url, **kwargs):
+                self.posts.append((url, kwargs))
+                if len(self.posts) == 1:
+                    return _Response(status_code=409, text=busy_text)
+                return _Response(
+                    {"code": 0, "data": {"chat_session_id": "s2", "message_id": "m2"}}
+                )
+
+        async def run():
+            client = BusyOnceClient()
+            options = {"_account_id": "account-1"}
+            result = await trae_remote_client.create_session(
+                client,
+                "jwt-token",
+                "auto",
+                [{"role": "user", "content": "hello"}],
+                options=options,
+            )
+            return result, client.posts, options
+
+        result, posts, options = asyncio.run(run())
+        self.assertEqual(result, ("s2", "m2"))
+        self.assertEqual(len(posts), 2)
+        first, second = (
+            json.loads(post[1]["json"]["initial_message"]["common_params"])[
+                "biz_session_id"
+            ]
+            for post in posts
+        )
+        self.assertNotEqual(first, second)
+        self.assertNotIn("_session_nonce", options)
+
+    def test_create_session_gives_up_after_repeated_busy_responses(self):
+        class AlwaysBusyClient(_Client):
+            async def post(self, url, **kwargs):
+                self.posts.append((url, kwargs))
+                return _Response(
+                    status_code=409,
+                    text='{"error":{"reason":"operation_in_progress","retry_after_seconds":0}}',
+                )
+
+        async def run():
+            client = AlwaysBusyClient()
+            with self.assertRaises(trae_remote_client.RemoteSessionBusy):
+                await trae_remote_client.create_session(
+                    client,
+                    "jwt-token",
+                    "auto",
+                    [{"role": "user", "content": "hello"}],
+                )
+            return client.posts
+
+        self.assertEqual(len(asyncio.run(run())), 3)
+
     def test_create_session_normalizes_nested_non_json_values(self):
         async def run():
             client = _Client()
