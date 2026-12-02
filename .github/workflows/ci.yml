@@ -40,6 +40,9 @@ jobs:
       - name: Prepare compose inputs
         run: |
           cp .env.example .env
+          # CI has no Trae credentials. web-login mode starts without a token,
+          # which is enough to prove the image boots and serves /healthz.
+          sed -i 's/^TRAE_AUTH_SOURCE=auto$/TRAE_AUTH_SOURCE=web-login/' .env
           # The production compose file joins the external new-api network.
           # Pre-create it so `compose config`/`up` can resolve the reference
           # on an empty CI host.
